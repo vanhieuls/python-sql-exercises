@@ -374,3 +374,85 @@ WHERE user_id <= 20
 ORDER BY user_id, event_time DESC
 LIMIT 2 BY user_id;
 
+
+-- ### Bài 85 — Projection tối ưu truy vấn (Hard)
+-- Thêm `PROJECTION` để tăng tốc query group-by theo category; viết query dùng projection.
+-- > **Gợi ý:** `ALTER TABLE ... ADD PROJECTION p (SELECT category, sum(amount) GROUP BY category)`. ClickHouse tự chọn projection khi query khớp.
+--
+ALTER TABLE shop.events
+    ADD PROJECTION IF NOT EXISTS p_category_revenue(
+        SELECT event_type, category, sum(price * quantity), count()
+        GROUP BY event_type, category
+    );
+
+ALTER TABLE shop.events MATERIALIZE PROJECTION p_category_revenue;
+
+-- Theo dõi tiến độ xây projection cho dữ liệu cũ (is_done = 1)
+SELECT command, is_done, parts_to_do
+FROM system.mutations
+WHERE database = 'shop' AND table = 'events'
+ORDER BY create_time DESC
+LIMIT 5;
+
+-- Query khớp projection → ClickHouse tự đọc từ projection thay vì 5 triệu dòng
+SELECT category,
+    sum(price * quantity) AS revenue,
+    count() AS purchases
+FROM shop.events
+WHERE event_type = 'purchase'
+GROUP BY category
+ORDER BY revenue DESC;
+
+-- Kiểm tra kế hoạch
+EXPLAIN
+SELECT category, sum(price * quantity) AS revenue
+FROM shop.events
+WHERE event_type = 'purchase'
+GROUP BY category;
+
+-- ### Bài 86 — TTL tổng hợp dữ liệu cũ (Hard)
+-- Thiết kế TTL nén dữ liệu cũ hơn 90 ngày thành tổng hợp theo ngày.
+-- > **Gợi ý:** `TTL event_time + INTERVAL 90 DAY GROUP BY toDate(event_time) SET amount = sum(amount)`.
+--
+
+CREATE TABLE IF NOT EXISTS shop.ttl_sales_rollup
+(
+    event_date Date,
+    category   LowCardinality(String),
+    event_time DateTime,
+    amount     Decimal(38, 2),
+    orders     UInt64
+)
+ENGINE = MergeTree
+ORDER BY (event_date, category)
+TTL event_time + INTERVAL 90 DAY
+    GROUP BY event_date, category
+    SET amount = sum(amount),
+        orders = sum(orders),
+        event_time = min(event_time);
+
+TRUNCATE TABLE shop.ttl_sales_rollup;
+
+INSERT INTO shop.ttl_sales_rollup
+SELECT event_date, category, event_time, price * quantity, 1
+FROM shop.events
+WHERE event_type = 'purchase';
+
+-- Trước khi áp TTL
+SELECT event_time < now() - INTERVAL 90 DAY AS older_than_90d,
+    count() AS rows,
+    sum(amount) AS total_amount,
+    sum(orders) AS total_orders
+FROM shop.ttl_sales_rollup
+GROUP BY older_than_90d;
+
+-- Ép merge để TTL chạy 
+OPTIMIZE TABLE shop.ttl_sales_rollup FINAL;
+
+-- Sau khi áp TTL: dòng cũ giảm mạnh, tổng tiền không đổi
+SELECT event_time < now() - INTERVAL 90 DAY AS older_than_90d, 
+    count() AS rows,
+    sum(amount) AS total_amount,
+    sum(orders) AS total_orders
+FROM shop.ttl_sales_rollup
+GROUP BY older_than_90d;
