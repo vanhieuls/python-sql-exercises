@@ -5,46 +5,107 @@ USE shop;
 -- =====================================================================
 
 -- ### Bài 11 — lagInFrame / leadInFrame và frame mặc định (Medium)
--- Với 1 000 user đầu tiên, tính cho mỗi đơn (orders FINAL): thời gian (giờ) từ đơn **trước** và tới đơn **kế tiếp** của cùng user. Viết bản "ngây thơ" `leadInFrame(created_at) OVER (PARTITION BY user_id ORDER BY created_at)` → giải thích vì sao luôn ra giá trị mặc định (1970-01-01), rồi sửa. Kết quả: `user_id, order_id, created_at, hours_since_prev, hours_to_next`.
--- > **Gợi ý:** `lagInFrame`/`leadInFrame` **tôn trọng frame**. Frame mặc định khi có `ORDER BY` là `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` → không có dòng phía sau. Sửa: `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` (hoặc `ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING`). Giá trị không tồn tại trả default của kiểu → dùng tham số thứ 3 hoặc kiểm tra `row_number()`.
+-- Với 1 000 user đầu tiên, tính cho mỗi đơn (orders FINAL): thời gian (giờ) từ đơn **trước** và tới đơn **kế tiếp** của cùng user. 
+--Viết bản "ngây thơ" `leadInFrame(created_at) OVER (PARTITION BY user_id ORDER BY created_at)` → giải thích vì sao luôn ra giá trị mặc định (1970-01-01), rồi sửa.
+-- Kết quả: `user_id, order_id, created_at, hours_since_prev, hours_to_next`.
+-- > **Gợi ý:** `lagInFrame`/`leadInFrame` **tôn trọng frame**. Frame mặc định khi có `ORDER BY` là `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` → không có dòng phía sau. 
+--Sửa: `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` (hoặc `ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING`). 
+--Giá trị không tồn tại trả default của kiểu → dùng tham số thứ 3 hoặc kiểm tra `row_number()`.
 
-
+SELECT user_id, order_id, created_at, 
+       dateDiff('hour', lagInFrame(created_at) OVER (PARTITION BY user_id ORDER BY created_at),created_at) AS hours_since_prev,
+       dateDiff('hour', created_at, leadInFrame(created_at) OVER (PARTITION BY user_id ORDER BY created_at ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)) AS hours_to_next
+FROM shop.orders FINAL
+WHERE user_id <= 1000
+ORDER BY user_id, created_at
 
 
 -- ### Bài 12 — Doanh thu tháng và MoM (Easy)
 -- Doanh thu theo tháng từ `orders FINAL` (paid/shipped), doanh thu tháng trước và % tăng trưởng. Tháng đầu tiên phải là `NULL` chứ không phải 0. Kết quả: `month, revenue, prev_revenue, mom_pct`.
 -- > **Gợi ý:** `lagInFrame(toNullable(revenue)) OVER (ORDER BY month ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)` — bọc `toNullable` để dòng đầu ra `NULL` thay vì 0. Chia: `revenue / nullIf(prev, 0)`.
 
-
+WITH monthly_revenue AS(
+    SELECT toStartOfMonth(created_at) AS month, sum(total_amount) AS revenue
+    FROM shop.orders FINAL
+    WHERE order_status IN ('paid', 'shipped')
+    GROUP BY month
+)
+SELECT month, revenue, lagInFrame(toNullable(revenue)) OVER (ORDER BY month) AS pre_revenue, (toFloat64(revenue)toFloat64(pre_revenue))/toFloat64(pre_revenue)*100 AS mom_pct
+FROM monthly_revenue
+ORDER BY month;
 
 
 -- ### Bài 13 — Top 3 quốc gia mỗi tháng: window vs LIMIT BY (Medium)
 -- Với mỗi tháng, lấy 3 quốc gia doanh thu cao nhất (events purchase). Viết bằng `row_number() OVER (...)` và bằng `ORDER BY month, revenue DESC LIMIT 3 BY month`. Kết quả: `month, country, revenue, rnk`.
 -- > **Gợi ý:** `LIMIT n BY cols` là cú pháp riêng của ClickHouse, gọn và thường nhanh hơn window cho top-N mỗi nhóm. Muốn cột `rnk` thì vẫn cần window.
 
+WITH monthly_rank AS(
+SELECT toStartOfMonth(event_date) AS month, country,
+       sum(price*quantity) AS revenue
+FROM shop.events
+WHERE event_type='purchase'
+GROUP BY month, country
+)
+SELECT *
+FROM( 
+    SELECT month, country, revenue, row_number() OVER (PARTITION BY month ORDER BY revenue DESC) AS rnk
+    FROM monthly_rank
+)
 
+WHERE rnk <=3
+ORDER BY month, rnk;
 
 
 -- ### Bài 14 — Running total reset theo tháng (Medium)
 -- Doanh thu theo ngày (events purchase) và doanh thu lũy kế từ đầu tháng (MTD), kèm % MTD so với tổng cả tháng. Kết quả: `event_date, revenue, mtd_revenue, mtd_pct_of_month`.
 -- > **Gợi ý:** `sum(revenue) OVER (PARTITION BY toStartOfMonth(event_date) ORDER BY event_date)` và `sum(revenue) OVER (PARTITION BY toStartOfMonth(event_date))` (không `ORDER BY` → cả partition).
 
-
+WITH daily AS (
+    SELECT event_date, toFloat64(sum(price*quantity)) AS revenue
+    FROM shop.events
+    WHERE event_type='purchase'
+    GROUP BY event_date
+)
+SELECT event_date, revenue, 
+       sum(revenue) OVER (PARTITION BY toStartOfMonth(event_date) ORDER BY event_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS mtd_revenue,
+       round(mtd_revenue/sum(revenue) OVER(PARTITION BY toStartOfMonth(event_date))*100,2) AS mtd_pct_of_month
+FROM daily 
+ORDER BY event_date;
 
 
 -- ### Bài 15 — Moving average 7 ngày: ROWS vs RANGE (Hard)
 -- Tính MA7 doanh thu theo ngày bằng `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW` và `RANGE BETWEEN 6 PRECEDING AND CURRENT ROW` (ORDER BY cột `Date`). Lọc bỏ các ngày Chủ nhật **trước khi** tính để thấy khác biệt. Kết quả: `event_date, revenue, ma7_rows, ma7_range`.
 -- > **Gợi ý:** `RANGE` với offset số trên cột `Date` tính theo **giá trị ngày** (6 ngày lịch), `ROWS` tính theo **số dòng**. Cách khác: dựng đủ ngày bằng `ORDER BY event_date WITH FILL` rồi dùng `ROWS`.
 
-
+WITH daily AS (
+    SELECT event_date, toFloat64(sum(price * quantity)) AS revenue
+    FROM shop.events
+    WHERE event_type = 'purchase'
+      AND toDayOfWeek(event_date) != 7         
+)
+SELECT event_date, revenue,
+       avg(revenue) OVER (ORDER BY event_date ROWS  BETWEEN 6 PRECEDING AND CURRENT ROW) AS ma7_rows,
+       avg(revenue) OVER (ORDER BY event_date RANGE BETWEEN 6 PRECEDING AND CURRENT ROW) AS ma7_range
+FROM daily
+ORDER BY event_date;
 
 
 -- ### Bài 16 — So với cùng ngày tuần trước (Medium)
 -- Doanh thu theo ngày và % thay đổi so với **cùng thứ của tuần trước** (D-7). Kết quả: `event_date, revenue, revenue_d7, wow_pct`.
 -- > **Gợi ý:** `lagInFrame(revenue, 7) OVER (ORDER BY event_date ROWS BETWEEN 7 PRECEDING AND CURRENT ROW)` — chỉ đúng khi không thiếu ngày. An toàn hơn: self join `ON a.event_date = b.event_date + 7`, hoặc `any(revenue) OVER (ORDER BY event_date RANGE BETWEEN 7 PRECEDING AND 7 PRECEDING)`.
 
-
-
+WITH daily AS (
+    SELECT event_date, toFloat64(sum(price * quantity)) AS revenue
+    FROM shop.events
+    WHERE event_type = 'purchase'
+    GROUP BY event_date
+)
+SELECT event_date, revenue,
+       any(toNullable(revenue)) OVER (ORDER BY event_date
+                                      RANGE BETWEEN 7 PRECEDING AND 7 PRECEDING) AS revenue_d7,
+       round((revenue - revenue_d7) / nullIf(revenue_d7, 0) * 100, 2)            AS wow_pct
+FROM daily
+ORDER BY event_date;
 
 -- ### Bài 17 — Gaps & islands: chuỗi ngày hoạt động liên tiếp (Hard)
 -- Với mỗi user có `purchase`, tìm chuỗi ngày mua hàng liên tiếp dài nhất. Liệt kê top 20 user có chuỗi dài nhất. Kết quả: `user_id, streak_start, streak_end, streak_days`.
