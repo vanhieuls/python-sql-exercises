@@ -136,6 +136,20 @@ ORDER BY brand, revenue DESC;
 -- Gán bậc giá cho mỗi sản phẩm theo các ngưỡng `[0, 50, 100, 150]` (`budget`, `mid`, `upper`, `premium`) rồi tính doanh thu theo bậc. Làm 2 cách: `multiIf` và hàm mảng (`arrayFirstIndex`/`arrayLastIndex` trên mảng ngưỡng). Kết quả: `band, products, revenue`.
 -- > **Gợi ý:** Join với điều kiện bất đẳng thức chỉ được hỗ trợ ở các bản mới và còn hạn chế; trong ClickHouse thường biến khoảng thành **biểu thức** hoặc dùng `ASOF JOIN` khi cần "giá trị ngưỡng gần nhất ≤ x".
 
+SELECT multiIf(p.list_price >= 150, 'premium',
+               p.list_price >= 100, 'upper',
+               p.list_price >= 50,  'mid',
+               'budget') AS band,
+       count()    AS products,
+       sum(i.rev) AS revenue
+FROM shop.products AS p
+LEFT JOIN (
+    SELECT product_id, sum(unit_price * quantity) AS rev
+    FROM shop.order_items
+    GROUP BY product_id
+) AS i ON i.product_id = p.product_id
+GROUP BY band
+ORDER BY min(p.list_price);
 
 
 
