@@ -8,42 +8,180 @@ SET search_path TO shop;
 -- Dùng chuỗi CTE: `order_totals` (giá trị mỗi đơn hợp lệ) → `customer_totals` (tổng chi tiêu, số đơn mỗi khách) → phân khúc: `VIP` nếu tổng chi tiêu thuộc top 10%, `Regular` nếu ≥ trung vị, còn lại `Low`. Đếm số khách và tổng chi tiêu mỗi phân khúc. Kết quả: `segment, customers, total_spent`.
 -- > **Gợi ý:** Tính ngưỡng bằng CTE `thresholds` với `percentile_cont(0.9)` và `percentile_cont(0.5)` rồi `CROSS JOIN`. Mỗi CTE nên làm 1 việc — dễ đọc, dễ debug từng bước.
 
-
+WITH order_totals AS (
+    SELECT o.id AS order_id, o.customer_id,
+           SUM(d.quantity*d.unit_price*(1-d.discount/100)) AS order_total
+    FROM orders o
+    JOIN order_details d ON d.order_id=o.id
+    WHERE o.status IN ('paid', 'shipped')
+    GROUP BY o.id
+),
+customer_totals AS (
+    SELECT customer_id, COUNT(*) AS order_count, SUM(order_total) AS total_spent
+    FROM order_totals
+    GROUP BY customer_id
+),
+thresholds AS (
+    SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY total_spent) AS p90,
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY total_spent) AS p50
+    FROM customer_totals
+),
+segmented AS (
+    SELECT c.customer_id, c.total_spent,
+           CASE WHEN c.total_spent>=t.p90 THEN 'VIP'
+                WHEN c.total_spent>=t.p50 THEN 'Regular'
+                ELSE 'Low'
+           END AS segment
+    FROM customer_totals c
+    CROSS JOIN thresholds t
+)
+SELECT segment,
+       COUNT(*) AS customers,
+       ROUND(SUM(total_spent), 2) AS total_spent
+FROM segmented
+GROUP BY segment
+ORDER BY total_spent DESC;
 
 
 -- ### Bài 12 — CTE dùng lại nhiều lần (Medium)
 -- Tính doanh thu từng tháng trong 12 tháng gần nhất, so sánh với doanh thu trung bình tháng của chính 12 tháng đó; đánh dấu tháng `above_avg`. Kết quả: `month, revenue, avg_monthly_revenue, above_avg`.
 -- > **Gợi ý:** CTE `monthly` được tham chiếu 2 lần (một lần để tính AVG). Từ PG12, CTE được tham chiếu ≥ 2 lần mặc định bị *materialize* (tính 1 lần). Có thể thay bằng `AVG(revenue) OVER ()`.
 
-
+WITH monthly AS (
+    SELECT date_trunc('month', o.order_date)::date AS month,
+           SUM(d.quantity*d.unit_price*(1-d.discount/100)) AS revenue
+    FROM orders o
+    JOIN order_details d ON d.order_id=o.id
+    WHERE o.status IN ('paid', 'shipped')
+      AND o.order_date>=date_trunc('month', NOW())-INTERVAL '11 months'
+    GROUP BY month
+)
+SELECT month,
+       ROUND(revenue, 2) AS revenue,
+       ROUND((SELECT AVG(revenue) FROM monthly), 2) AS avg_monthly_revenue,
+       revenue>(SELECT AVG(revenue) FROM monthly) AS above_avg
+FROM monthly
+ORDER BY month;
 
 
 -- ### Bài 13 — Recursive CTE sinh dãy ngày (Medium)
 -- Không dùng `generate_series`, viết recursive CTE sinh 30 ngày gần nhất, sau đó `LEFT JOIN` doanh thu theo ngày để ngày không có đơn vẫn hiện doanh thu 0. Kết quả: `day, revenue`.
 -- > **Gợi ý:** `WITH RECURSIVE days(d) AS (SELECT CURRENT_DATE - 29 UNION ALL SELECT d + 1 FROM days WHERE d < CURRENT_DATE)`. Luôn có điều kiện dừng trong phần đệ quy.
 
-
+WITH RECURSIVE days(day) AS (
+    SELECT CURRENT_DATE-29
+    UNION ALL
+    SELECT day+1
+    FROM days
+    WHERE day<CURRENT_DATE
+),
+daily_revenue AS (
+    SELECT o.order_date::date AS day,
+           SUM(d.quantity*d.unit_price*(1-d.discount/100)) AS revenue
+    FROM orders o
+    JOIN order_details d ON d.order_id=o.id
+    WHERE o.status IN ('paid', 'shipped')
+      AND o.order_date>=CURRENT_DATE-29
+    GROUP BY 1
+)
+SELECT days.day,
+       ROUND(COALESCE(r.revenue, 0), 2) AS revenue
+FROM days
+LEFT JOIN daily_revenue r ON r.day=days.day
+ORDER BY days.day;
 
 
 -- ### Bài 14 — Cây tổ chức từ CEO (Hard)
 -- Từ `employees`, in toàn bộ cây tổ chức: cấp (`level`, CEO = 1), đường dẫn quản lý dạng `An > Binh > Giang > Hieu`, sắp xếp theo đường dẫn để in ra đúng thứ tự cây. Kết quả: `id, name, level, path`.
 -- > **Gợi ý:** Anchor: `WHERE manager_id IS NULL`. Phần đệ quy join `employees e ON e.manager_id = t.id`, `path || ' > ' || e.name`, `level + 1`. Thụt lề cho đẹp: `repeat('  ', level - 1) || name`.
 
+WITH RECURSIVE tree AS (
+    SELECT id, name,
+           1 AS level,
+           name AS path,
+           ARRAY[name] AS sort_path
+    FROM employees
+    WHERE manager_id IS NULL
 
+    UNION ALL
+
+    SELECT e.id, e.name,
+           t.level+1,
+           t.path||' > '||e.name,
+           t.sort_path||e.name
+    FROM tree t
+    JOIN employees e ON e.manager_id=t.id
+)
+SELECT id,
+       repeat('    ', level-1)||name AS name,
+       level,
+       path
+FROM tree
+ORDER BY sort_path;
+
+-- Cách khác (PG14+)
+WITH RECURSIVE tree AS (
+    SELECT id, name, 1 AS level, name AS path
+    FROM employees
+    WHERE manager_id IS NULL
+    UNION ALL
+    SELECT e.id, e.name, t.level+1, t.path||' > '||e.name
+    FROM tree t
+    JOIN employees e ON e.manager_id=t.id
+) SEARCH DEPTH FIRST BY name SET ord
+SELECT id, repeat('    ', level-1)||name AS name, level, path
+FROM tree
+ORDER BY ord;
 
 
 -- ### Bài 15 — Toàn bộ cấp dưới & tổng lương team (Hard)
 -- Với **mỗi** quản lý (người có ít nhất 1 cấp dưới), đếm tổng số cấp dưới trực tiếp + gián tiếp và tổng lương của cả team (không tính bản thân quản lý). Kết quả: `manager_id, manager_name, team_size, team_salary`.
 -- > **Gợi ý:** Recursive CTE sinh cặp `(root_manager_id, employee_id)`: anchor là mọi cặp (manager_id, id) trực tiếp, phần đệ quy nối tiếp xuống dưới với cùng `root_manager_id`. Sau đó `GROUP BY root_manager_id`.
 
+WITH RECURSIVE subordinates AS (
+    SELECT manager_id AS root_manager_id,
+           id AS employee_id,
+           salary
+    FROM employees
+    WHERE manager_id IS NOT NULL
 
+    UNION ALL
+
+    SELECT s.root_manager_id,
+           e.id,
+           e.salary
+    FROM subordinates s
+    JOIN employees e ON e.manager_id=s.employee_id
+)
+SELECT m.id AS manager_id,
+       m.name AS manager_name,
+       COUNT(*) AS team_size,
+       SUM(s.salary) AS team_salary
+FROM subordinates s
+JOIN employees m ON m.id=s.root_manager_id
+GROUP BY m.id
+ORDER BY team_size DESC, m.id;
 
 
 -- ### Bài 16 — Chuỗi quản lý từ dưới lên (Medium)
 -- Với nhân viên `Xuan` (id 19), liệt kê toàn bộ chuỗi quản lý từ trực tiếp lên tới CEO. Kết quả: `step, id, name, salary` (step 1 = quản lý trực tiếp).
 -- > **Gợi ý:** Đệ quy đi ngược: anchor là quản lý trực tiếp của nhân viên, phần đệ quy `JOIN employees m ON m.id = t.manager_id`. Dừng khi `manager_id IS NULL`.
 
+WITH RECURSIVE chain AS (
+    SELECT 1 AS step, m.id, m.name, m.salary, m.manager_id
+    FROM employees e
+    JOIN employees m ON m.id=e.manager_id
+    WHERE e.id=19
 
+    UNION ALL
+
+    SELECT c.step+1, m.id, m.name, m.salary, m.manager_id
+    FROM chain c
+    JOIN employees m ON m.id=c.manager_id
+)
+SELECT step, id, name, salary
+FROM chain
+ORDER BY step;
 
 
 -- ### Bài 17 — Phát hiện vòng lặp trong dữ liệu cây (Hard)
