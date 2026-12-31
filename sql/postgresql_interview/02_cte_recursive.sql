@@ -188,23 +188,113 @@ ORDER BY step;
 -- Tạo bảng tạm `emp_bad` bằng `CREATE TEMP TABLE emp_bad AS SELECT * FROM employees;` rồi cố tình tạo vòng lặp: `UPDATE emp_bad SET manager_id = 19 WHERE id = 7;` (7 → 19 → 7). Viết recursive CTE đi từ CEO mà **không bị lặp vô hạn**, và chỉ ra những nhân viên nằm trong vòng lặp. Kết quả: `id, name, path, is_cycle`.
 -- > **Gợi ý:** Cách 1 (mọi phiên bản): mang theo mảng `path_ids BIGINT[]`, chỉ đệ quy khi `NOT e.id = ANY(path_ids)`. Cách 2 (PG14+): mệnh đề `CYCLE id SET is_cycle USING path`. Lưu ý: nhân viên trong vòng lặp có thể không đi tới được từ CEO — hãy anchor từ mọi nhân viên để tìm chúng.
 
+DROP TABLE IF EXISTS emp_bad;
+CREATE TEMP TABLE emp_bad AS SELECT * FROM employees;
+UPDATE emp_bad SET manager_id=19 WHERE id=7;
 
+-- (a) đi từ CEO, không bị lặp
+WITH RECURSIVE tree AS (
+    SELECT id, name, name AS path, ARRAY[id] AS path_ids
+    FROM emp_bad
+    WHERE manager_id IS NULL
+    UNION ALL
+    SELECT e.id, e.name, t.path||' > '||e.name, t.path_ids||e.id
+    FROM tree t
+    JOIN emp_bad e ON e.manager_id=t.id
+    WHERE NOT e.id=ANY(t.path_ids)
+)
+SELECT id, name, path
+FROM tree
+ORDER BY path_ids;
+
+-- (b) nhân viên nằm trong vòng lặp
+WITH RECURSIVE walk AS (
+    SELECT id AS start_id, id, name, name AS path
+    FROM emp_bad
+    UNION ALL
+    SELECT w.start_id, e.id, e.name, w.path||' > '||e.name
+    FROM walk w
+    JOIN emp_bad e ON e.manager_id=w.id
+) CYCLE id SET is_cycle USING path_ids
+SELECT id, name, path, is_cycle
+FROM walk
+WHERE is_cycle AND id=start_id
+ORDER BY id;
 
 
 -- ### Bài 18 — MATERIALIZED vs NOT MATERIALIZED (Hard)
 -- Viết CTE `big_orders` lấy mọi đơn và giá trị đơn, rồi query chính chỉ lọc `WHERE customer_id = 42`. Chạy `EXPLAIN ANALYZE` với `WITH big_orders AS MATERIALIZED (...)` và `AS NOT MATERIALIZED (...)`. So sánh số dòng được quét và thời gian; giải thích *predicate pushdown*.
 -- > **Gợi ý:** Khi CTE bị materialize, điều kiện ở query ngoài **không** đẩy vào trong CTE được → phải tính toàn bộ CTE trước. Trước PG12 mọi CTE đều là "optimization fence".
 
+-- (a) MATERIALIZED
+EXPLAIN ANALYZE
+WITH big_orders AS MATERIALIZED (
+    SELECT o.id AS order_id, o.customer_id,
+           SUM(d.quantity*d.unit_price*(1-d.discount/100)) AS order_total
+    FROM orders o
+    JOIN order_details d ON d.order_id=o.id
+    GROUP BY o.id, o.customer_id
+)
+SELECT * FROM big_orders WHERE customer_id=42;
 
+-- (b) NOT MATERIALIZED
+EXPLAIN ANALYZE
+WITH big_orders AS NOT MATERIALIZED (
+    SELECT o.id AS order_id, o.customer_id,
+           SUM(d.quantity*d.unit_price*(1-d.discount/100)) AS order_total
+    FROM orders o
+    JOIN order_details d ON d.order_id=o.id
+    GROUP BY o.id, o.customer_id
+)
+SELECT * FROM big_orders WHERE customer_id=42;
 
 
 -- ### Bài 19 — Data-modifying CTE: lưu trữ đơn cũ (Hard)
 -- Trong một transaction (kết thúc bằng `ROLLBACK` để giữ dữ liệu), chuyển các đơn `cancelled` cũ hơn 1 năm sang bảng `orders_archive` (tạo bằng `CREATE TABLE orders_archive (LIKE orders INCLUDING ALL)`) bằng **một câu lệnh** duy nhất. Nhớ xử lý `order_details` trước vì có khoá ngoại. Kết quả: số dòng đã chuyển.
 -- > **Gợi ý:** `WITH del_details AS (DELETE FROM order_details WHERE order_id IN (...) RETURNING order_id), moved AS (DELETE FROM orders WHERE ... RETURNING *) INSERT INTO orders_archive SELECT * FROM moved;`. Mọi CTE trong cùng câu lệnh nhìn thấy cùng một *snapshot* — các CTE không thấy thay đổi của nhau.
 
+BEGIN;
 
+CREATE TABLE orders_archive (LIKE orders INCLUDING ALL);
+
+WITH old_orders AS (
+    SELECT id
+    FROM orders
+    WHERE status='cancelled' AND order_date<NOW()-INTERVAL '1 year'
+),
+del_details AS (
+    DELETE FROM order_details
+    WHERE order_id IN (SELECT id FROM old_orders)
+),
+moved AS (
+    DELETE FROM orders
+    WHERE id IN (SELECT id FROM old_orders)
+    RETURNING *
+)
+INSERT INTO orders_archive
+SELECT * FROM moved;
+
+SELECT COUNT(*) AS moved_rows FROM orders_archive;
+
+ROLLBACK;
 
 
 -- ### Bài 20 — Ngày giao dự kiến theo ngày làm việc (Hard)
 -- Với mỗi đơn `paid` trong 7 ngày gần nhất, tính ngày giao dự kiến = ngày đặt + **3 ngày làm việc** (bỏ Thứ 7, Chủ nhật). Dùng recursive CTE đếm từng ngày. Kết quả: `order_id, order_day, expected_delivery_day`.
 -- > **Gợi ý:** CTE đệ quy mang theo `(order_id, d, business_days_counted)`; mỗi bước `d + 1`, cộng 1 vào bộ đếm nếu `EXTRACT(ISODOW FROM d + 1) < 6`. Dừng khi bộ đếm = 3. Thử viết lại bằng `generate_series` + `row_number()` cho gọn.
+
+WITH RECURSIVE walk AS (
+    SELECT id AS order_id, order_date::date AS order_day, order_date::date AS d, 0 AS cnt
+    FROM orders
+    WHERE status='paid' AND order_date>=CURRENT_DATE-6
+    UNION ALL
+    SELECT order_id, order_day, d+1,
+           CASE WHEN EXTRACT(ISODOW FROM d+1)<6 THEN cnt+1 ELSE cnt END
+    FROM walk
+    WHERE cnt<3
+)
+SELECT order_id, order_day, d AS expected_delivery_day
+FROM walk
+WHERE cnt=3
+ORDER BY order_day, order_id;
+
